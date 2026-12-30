@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Я тебя люблю</title>
+
+    <!-- Telegram Mini App SDK -->
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        html, body {
+            width: 100vw;
+            height: 100dvh;
+            overflow: hidden;
+            background-color: #000000;
+            touch-action: manipulation;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100dvh;
+            background-color: #000000;
+        }
+    </style>
+</head>
+<body>
+    <!-- Полноэкранный Retina Canvas без лишних элементов интерфейса -->
+    <canvas id="heartCanvas"></canvas>
+
+    <script>
+        (function () {
+            'use strict';
+
+            // =========================================================================
+            // 1. БЕЗОПАСНАЯ ИНИЦИАЛИЗАЦИЯ TELEGRAM MINI APP
+            // =========================================================================
+            try {
+                if (window.Telegram && window.Telegram.WebApp) {
+                    const tg = window.Telegram.WebApp;
+                    tg.ready();
+                    tg.expand();
+                    if (typeof tg.setHeaderColor === 'function') {
+                        tg.setHeaderColor('#000000');
+                    }
+                    if (typeof tg.setBackgroundColor === 'function') {
+                        tg.setBackgroundColor('#000000');
+                    }
+                }
+            } catch (err) {
+                console.warn('Telegram WebApp API недоступен:', err);
+            }
+
+            // =========================================================================
+            // 2. КОНСТАНТЫ ДИЗАЙНА И ТАЙМИНГОВ АНИМАЦИИ
+            // =========================================================================
+            const TEXT_COLOR = '#E60000';
+            const PHRASE = 'Я тебя люблю • ';
+
+            const EDGE_DURATION = 2.4;       // Фаза 1: прорисовка контура по краям (сек)
+            const PAUSE_AFTER_EDGE = 0.25;   // Драматическая пауза перед заполнением внутри (сек)
+            const FILL_DURATION = 3.2;       // Фаза 2: постепенное заполнение слоями внутрь (сек)
+            const CHAR_POP_DURATION = 0.28;  // Длительность появления каждой буквы (сек)
+
+            // =========================================================================
+            // 3. СОСТОЯНИЕ CANVAS И АНИМАЦИИ
+            // =========================================================================
+            const canvas = document.getElementById('heartCanvas');
+            const ctx = canvas.getContext('2d');
+
+            let width = 0;
+            let height = 0;
+            let dpr = 1;
+            let centerX = 0;
+            let centerY = 0;
+            let fontSize = 11;
+            let fontSpec = '';
+
+            let characters = [];
+            let totalRevealEnd = 0;
+            let animStartTime = 0;
+
+            // =========================================================================
+            // 4. МАТЕМАТИКА СЕРДЦА: (x^2 + y^2 - 1)^3 - x^2 * y^3 <= 0
+            // =========================================================================
+            function isInsideHeart(x, y) {
+                const a = x * x + y * y - 1;
+                return (a * a * a - x * x * y * y * y) <= 0;
+            }
+
+            // =========================================================================
+            // 5. ПОСТРОЕНИЕ РАВНОМЕРНОЙ СЕТКИ, РАСЧЁТ ГЛУБИНЫ (BFS) И ОЧЕРЁДНОСТИ
+            // =========================================================================
+            function buildHeartGrid() {
+                characters = [];
+
+                // Подбираем плотную, но чёткую сетку под мобильные экраны
+                const minSide = Math.min(width, height * 0.88);
+                const targetCols = width < 380 ? 34 : 38;
+                const cellW = (minSide * 0.9) / targetCols;
+                const cellH = cellW * 1.28;
+
+                fontSize = Math.max(8.5, Math.min(16, cellW * 1.15));
+                fontSpec = `700 ${fontSize}px ui-monospace, "SF Mono", Menlo, Monaco, Consolas, "Roboto Mono", monospace`;
+
+                // Математические границы сердца: x ∈ [-1.15, 1.15], y ∈ [-1.0, 1.25]
+                const heartMathW = 2.32;
+                const heartMathH = 2.28;
+                const scaleX = (targetCols * cellW) / heartMathW;
+                const scaleY = scaleX; // Сохраняем классические пропорции 1:1
+
+                const cols = targetCols + 4; // Запас по 2 клетки по краям для корректного BFS
+                const rows = Math.ceil((heartMathH * scaleY) / cellH) + 4;
+
+                centerX = width / 2;
+                centerY = height / 2;
+
+                const gridOffsetX = centerX - ((cols - 1) * cellW) / 2;
+                const gridOffsetY = centerY - ((rows - 1) * cellH) / 2;
+
+                // 1) Определяем, какие ячейки сетки находятся внутри сердца
+                const inside = Array.from({ length: rows }, () => new Uint8Array(cols));
+                const mathCoords = Array.from({ length: rows }, () => new Array(cols));
+
+                for (let r = 0; r < rows; r++) {
+                    const py = gridOffsetY + r * cellH;
+                    // Смещаем центр по Y на +0.12 в мат. координатах для визуального центрирования
+                    const mathY = (centerY - py) / scaleY + 0.12;
+                    for (let c = 0; c < cols; c++) {
+                        const px = gridOffsetX + c * cellW;
+                        const mathX = (px - centerX) / scaleX;
+                        mathCoords[r][c] = { x: mathX, y: mathY, px, py };
+                        if (isInsideHeart(mathX, mathY)) {
+                            inside[r][c] = 1;
+                        }
+                    }
+                }
+
+                // 2) Вычисляем точную глубину каждой ячейки от внешнего края через BFS
+                // depth = 0 — внешний контур (граничит с пустотой), depth = 1, 2, ... — слои внутрь
+                const depth = Array.from({ length: rows }, () => new Int16Array(cols).fill(-1));
+                const queue = [];
+                const dirs = [
+                    [-1, 0], [1, 0], [0, -1], [0, 1]
+                ];
+
+                for (let r = 0; r < rows; r++) {
+                    for (let c = 0; c < cols; c++) {
+                        if (!inside[r][c]) continue;
+                        let isEdge = false;
+                        for (let d = 0; d < 4; d++) {
+                            const nr = r + dirs[d][0];
+                            const nc = c + dirs[d][1];
+                            if (nr < 0 || nr >= rows || nc < 0 || nc >= cols || !inside[nr][nc]) {
+                                isEdge = true;
+                                break;
+                            }
+                        }
+                        if (isEdge) {
+                            depth[r][c] = 0;
+                            queue.push([r, c]);
+                        }
+                    }
+                }
+
+                let head = 0;
+                let maxDepth = 0;
+                while (head < queue.length) {
+                    const [r, c] = queue[head++];
+                    const curD = depth[r][c];
+                    if (curD > maxDepth) maxDepth = curD;
+
+                    for (let d = 0; d < 4; d++) {
+                        const nr = r + dirs[d][0];
+                        const nc = c + dirs[d][1];
+                        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && inside[nr][nc] && depth[nr][nc] === -1) {
+                            depth[nr][nc] = curD + 1;
+                            queue.push([nr, nc]);
+                        }
+                    }
+                }
+
+                // 3) Заполняем горизонтальные строки фразой "Я тебя люблю • "
+                const edgeCells = [];
+                const interiorLayers = Array.from({ length: maxDepth }, () => []);
+
+                for (let r = 0; r < rows; r++) {
+                    // Сдвиг фразы от строки к строке, чтобы текст читался естественно
+                    let charCursor = (r * 5) % PHRASE.length;
+                    for (let c = 0; c < cols; c++) {
+                        if (!inside[r][c]) continue;
+
+                        const ch = PHRASE[charCursor % PHRASE.length];
+                        charCursor++;
+
+                        // Пробелы пропускаем в отрисовке, но сохраняем их шаг в сетке
+                        if (ch === ' ') continue;
+
+                        const coord = mathCoords[r][c];
+                        // Угол от верхней центральной ложбинки (0) симметрично вниз по обеим сторонам к острию (PI)
+                        const symAngle = Math.abs(Math.atan2(coord.x, coord.y - 0.15));
+
+                        const cellObj = {
+                            ch,
+                            x: coord.px,
+                            y: coord.py,
+                            depth: depth[r][c],
+                            symAngle,
+                            appearTime: 0
+                        };
+
+                        if (depth[r][c] === 0) {
+                            edgeCells.push(cellObj);
+                        } else {
+                            interiorLayers[depth[r][c] - 1].push(cellObj);
+                        }
+                    }
+                }
+
+                // 4) Фаза 1: Контур (depth === 0) от верхней ложбинки симметрично вниз к кончику
+                edgeCells.sort((a, b) => a.symAngle - b.symAngle);
+                for (let i = 0; i < edgeCells.length; i++) {
+                    const progress = edgeCells.length > 1 ? i / (edgeCells.length - 1) : 0;
+                    edgeCells[i].appearTime = progress * EDGE_DURATION;
+                    characters.push(edgeCells[i]);
+                }
+
+                // 5) Фаза 2: Внутренние слои (depth = 1 .. maxDepth) от краёв к центру
+                const fillStart = EDGE_DURATION + PAUSE_AFTER_EDGE;
+                const totalInteriorCount = interiorLayers.reduce((sum, layer) => sum + layer.length, 0);
+                let placedInterior = 0;
+
+                for (let l = 0; l < interiorLayers.length; l++) {
+                    const layer = interiorLayers[l];
+                    if (layer.length === 0) continue;
+
+                    // Внутри каждого концентрического слоя буквы тоже плавно бегут по периметру
+                    layer.sort((a, b) => a.symAngle - b.symAngle);
+
+                    for (let i = 0; i < layer.length; i++) {
+                        const progress = totalInteriorCount > 1 ? placedInterior / (totalInteriorCount - 1) : 1;
+                        layer[i].appearTime = fillStart + progress * FILL_DURATION;
+                        characters.push(layer[i]);
+                        placedInterior++;
+                    }
+                }
+
+                totalRevealEnd = fillStart + FILL_DURATION + CHAR_POP_DURATION;
+            }
+
+            // =========================================================================
+            // 6. ФУНКЦИИ ПЛАВНОСТИ И СЕРДЦЕБИЕНИЯ
+            // =========================================================================
+            /**
+             * Плавный pop-эффект: масштаб 0.2 -> 1.12 -> 1.0
+             */
+            function popScale(t) {
+                if (t <= 0) return 0.2;
+                if (t >= 1) return 1.0;
+                if (t < 0.65) {
+                    const k = t / 0.65;
+                    const ease = 1 - Math.pow(1 - k, 3);
+                    return 0.2 + (1.12 - 0.2) * ease;
+                } else {
+                    const k = (t - 0.65) / 0.35;
+                    const ease = 1 - Math.pow(1 - k, 2);
+                    return 1.12 - 0.12 * ease;
+                }
+            }
+
+            function easeOutCubic(t) {
+                return 1 - Math.pow(1 - t, 3);
+            }
+
+            /**
+             * Мягкое двойное сердцебиение после полного заполнения
+             */
+            function getHeartbeatScale(sec) {
+                const cycle = sec % 1.3;
+                let beat = 0;
+                if (cycle < 0.16) {
+                    beat = Math.sin((cycle / 0.16) * Math.PI) * 0.036;
+                } else if (cycle >= 0.23 && cycle < 0.39) {
+                    beat = Math.sin(((cycle - 0.23) / 0.16) * Math.PI) * 0.022;
+                }
+                return 1 + beat;
+            }
+
+            function restartAnimation() {
+                animStartTime = performance.now();
+            }
+
+            function handleResize() {
+                dpr = Math.min(window.devicePixelRatio || 1, 2);
+                width = window.innerWidth;
+                height = window.innerHeight;
+
+                canvas.width = Math.floor(width * dpr);
+                canvas.height = Math.floor(height * dpr);
+                canvas.style.width = `${width}px`;
+                canvas.style.height = `${height}px`;
+
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                buildHeartGrid();
+            }
+
+            // =========================================================================
+            // 7. ГЛАВНЫЙ ЦИКЛ ОТРИСОВКИ (60 FPS)
+            // =========================================================================
+            function render(now) {
+                if (!animStartTime) animStartTime = now;
+                const elapsed = (now - animStartTime) / 1000;
+
+                // Чисто-чёрный фон без градиентов и свечений
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(0, 0, width, height);
+
+                // Фаза 3: после появления всех букв включается мягкое сердцебиение
+                const pulseScale = elapsed >= totalRevealEnd
+                    ? getHeartbeatScale(elapsed - totalRevealEnd)
+                    : 1;
+
+                ctx.save();
+                if (pulseScale !== 1) {
+                    ctx.translate(centerX, centerY);
+                    ctx.scale(pulseScale, pulseScale);
+                    ctx.translate(-centerX, -centerY);
+                }
+
+                ctx.font = fontSpec;
+                ctx.fillStyle = TEXT_COLOR;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+
+                for (let i = 0; i < characters.length; i++) {
+                    const item = characters[i];
+                    if (elapsed < item.appearTime) continue;
+
+                    const rawT = Math.min(1, (elapsed - item.appearTime) / CHAR_POP_DURATION);
+
+                    if (rawT < 1) {
+                        const s = popScale(rawT);
+                        ctx.save();
+                        ctx.globalAlpha = easeOutCubic(rawT);
+                        ctx.translate(item.x, item.y);
+                        ctx.scale(s, s);
+                        ctx.fillText(item.ch, 0, 0);
+                        ctx.restore();
+                    } else {
+                        ctx.globalAlpha = 1;
+                        ctx.fillText(item.ch, item.x, item.y);
+                    }
+                }
+
+                ctx.restore();
+                ctx.globalAlpha = 1;
+
+                requestAnimationFrame(render);
+            }
+
+            // =========================================================================
+            // 8. ОБРАБОТЧИКИ СОБЫТИЙ
+            // =========================================================================
+            canvas.addEventListener('pointerdown', restartAnimation, { passive: true });
+
+            window.addEventListener('resize', () => {
+                handleResize();
+                restartAnimation();
+            });
+
+            window.onload = function () {
+                handleResize();
+                restartAnimation();
+                requestAnimationFrame(render);
+            };
+        })();
+    </script>
+</body>
+</html>
